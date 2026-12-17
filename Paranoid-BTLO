@@ -1,0 +1,314 @@
+# BTLO Lab – CVE-2021-3156 (Baron Samedit)
+
+## 1. Overview
+
+This lab investigates a Linux privilege escalation attack involving **CVE-2021-3156**, also known as **Baron Samedit**.
+
+The vulnerability affects the `sudo` utility and is caused by a heap-based buffer overflow in the argument parsing logic.
+
+The objective of this investigation was to identify the attacker's execution chain through Linux Audit Logs and determine whether privilege escalation was successful.
+
+---
+
+## 2. Understanding CVE-2021-3156
+
+**CVE-2021-3156 (Baron Samedit)** is a heap-based buffer overflow vulnerability in `sudo`.
+
+The vulnerability is related to incorrect argument handling when `sudoedit` is invoked with the `-s` option.
+
+Under specific conditions, specially crafted command-line arguments can cause a heap buffer overflow.
+
+This memory corruption can be exploited to achieve arbitrary code execution with elevated privileges.
+
+### Why is this important?
+
+The `sudo` executable is typically owned by root and has the SUID permission bit enabled.
+
+This allows it to execute with effective UID 0, even when launched by an ordinary user.
+
+An attacker can exploit the vulnerability to execute commands with root privileges without having legitimate sudo authorization.
+
+---
+
+## 3. Understanding the Audit Log Fields
+
+The following fields were particularly important during the investigation:
+
+| Field | Description |
+|---|---|
+| `auid` | Original login identity of the user |
+| `uid` | Real user ID |
+| `euid` | Effective user ID |
+| `suid` | Saved user ID |
+| `pid` | Process ID |
+| `ppid` | Parent process ID |
+| `comm` | Process command name |
+| `exe` | Executable file path |
+| `syscall` | System call number |
+| `success` | Indicates whether the system call succeeded |
+
+### Important distinction: UID, EUID and AUID
+
+- `auid=1001`: The original logged-in user was identified as UID 1001.
+- `uid=1001`: The real user identity remained 1001.
+- `euid=0`: The process was operating with root effective privileges.
+- `suid=0`: The saved user ID was root.
+
+The `auid` remaining 1001 while the process obtains root privileges is particularly useful when investigating privilege escalation.
+
+---
+
+## 4. Attack Investigation
+
+### Step 1 – Initial execution
+
+**Event ID: 481021**
+
+The audit log showed that the attacker executed:
+
+```bash
+./evil 0
+```
+
+The process information identified:
+
+```text
+comm="evil"
+pid=829992
+ppid=809662
+auid=1001
+uid=1001
+euid=1001
+```
+
+At this stage, the process was running with the attacker's regular user privileges.
+
+This event indicates the execution of the suspicious binary, but it does not yet demonstrate privilege escalation.
+
+### Step 2 – Exploiting sudo
+
+**Event ID: 481022**
+
+The same process executed the sudo binary using `sudoedit` mode.
+
+Relevant audit information:
+
+```text
+comm="sudoedit"
+exe="/usr/bin/sudo"
+auid=1001
+uid=1001
+euid=0
+suid=0
+```
+
+The command-line arguments included:
+
+```text
+sudoedit -s [crafted arguments]
+```
+
+The arguments contained unusually long strings.
+
+These observations are consistent with the exploitation attempt associated with CVE-2021-3156.
+
+### Why does `comm` show sudoedit while `exe` shows sudo?
+
+`sudoedit` is an alternative invocation name for the `sudo` executable.
+
+On systems where `/usr/bin/sudoedit` is a symbolic link to `/usr/bin/sudo`, both names refer to the same executable.
+
+The program determines its operating mode from the invocation name.
+
+Therefore:
+
+- `comm="sudoedit"` identifies the process name.
+- `exe="/usr/bin/sudo"` identifies the executable path.
+
+### Important observation: EUID=0
+
+The presence of:
+
+```text
+euid=0
+```
+
+in this event does not independently prove successful exploitation.
+
+The sudo executable is normally root-owned and SUID-enabled.
+
+Consequently, it can obtain an effective UID of 0 during normal execution.
+
+Additional evidence is required to confirm that the attacker obtained a root shell.
+
+### Step 3 – Additional system activity
+
+**Event IDs: 481023–481024**
+
+The same process performed socket-related operations.
+
+The audit records included:
+
+```text
+syscall=41
+syscall=42
+```
+
+These correspond to:
+
+- `socket()`
+- `connect()`
+
+The connection attempt to `/var/run/nscd/socket` failed.
+
+These events provide additional process activity but do not independently establish successful privilege escalation.
+
+### Step 4 – Root shell execution
+
+**Event ID: 481036**
+
+This was the most important event in the investigation.
+
+The same PID executed:
+
+```text
+/bin/sh
+```
+
+The audit record showed:
+
+```text
+comm="sh"
+exe="/usr/bin/dash"
+uid=0
+euid=0
+suid=0
+auid=1001
+```
+
+This indicates that the process transitioned to a shell running with root privileges.
+
+The original login identity remained UID 1001, while the process operated with root credentials.
+
+This is strong evidence of successful privilege escalation.
+
+---
+
+## 5. Understanding the Process Transition
+
+One important detail is that `execve()` does not necessarily create a new process.
+
+Instead, it replaces the current process image with another executable.
+
+In this investigation, the same PID (829992) transitioned through different executables:
+
+```text
+PID 829992
+    |
+    v
+evil
+    |
+    v
+sudoedit
+    |
+    v
+/bin/sh (dash)
+    |
+    v
+Root shell
+```
+
+This explains why the process ID remained the same while the executable and process name changed.
+
+---
+
+## 6. Why Was `/usr/bin/dash` Executed?
+
+The final shell was:
+
+```text
+/usr/bin/dash
+```
+
+`dash` is a Unix shell and command interpreter.
+
+The attacker obtained a shell operating with root privileges.
+
+The important evidence was:
+
+```text
+uid=0
+euid=0
+suid=0
+auid=1001
+```
+
+This combination indicates that the original user session was associated with UID 1001, but the shell was operating with root privileges.
+
+---
+
+## 7. Final Attack Timeline
+
+| Event ID | Activity | Significance |
+|---|---|---|
+| 481021 | `./evil 0` executed | Initial suspicious binary execution |
+| 481022 | `sudoedit -s` executed | Exploitation attempt |
+| 481023 | `socket()` | Socket creation |
+| 481024 | `connect()` | Connection attempt |
+| 481036 | `/bin/sh` executed | Root shell evidence |
+
+### Attack flow
+
+```text
+Initial User (UID 1001)
+        |
+        v
+Execute ./evil
+        |
+        v
+Invoke sudoedit -s
+        |
+        v
+CVE-2021-3156 Exploitation
+        |
+        v
+Privilege Escalation
+        |
+        v
+Execute /bin/sh
+        |
+        v
+Root Shell (UID 0)
+```
+
+---
+
+## 8. Key Takeaways
+
+During this investigation, the following concepts were particularly important:
+
+1. **SUID:** Explains why a root-owned executable can run with effective UID 0.
+2. **AUID:** Helps preserve the identity of the original logged-in user during privilege escalation.
+3. **EUID:** Identifies the effective privileges of a running process.
+4. **`execve()`:** Replaces the current process image without necessarily changing its PID.
+5. **`comm` vs. `exe`:** Distinguishes the process name from the executable path.
+6. **Audit Event IDs:** Help correlate related records and reconstruct process activity.
+7. **Buffer Overflow:** Can cause memory corruption and, when successfully exploited, allow control-flow hijacking.
+
+## 9. Conclusion
+
+The investigation identified a suspicious execution chain involving the `sudoedit -s` invocation associated with CVE-2021-3156.
+
+The initial execution occurred under a regular user account (UID 1001). The subsequent execution of the root-owned SUID `sudo` binary showed an effective UID of 0, which alone was not sufficient to confirm exploitation.
+
+The final audit record showed that the same process executed `/bin/sh` with UID, EUID and SUID set to 0, while retaining the original AUID of 1001.
+
+This provides strong evidence that the privilege escalation attempt succeeded and resulted in a root shell.
+
+---
+
+**Vulnerability:** CVE-2021-3156 – Baron Samedit  
+**Affected component:** sudo  
+**Vulnerability type:** Heap-based Buffer Overflow  
+**Security impact:** Local Privilege Escalation  
+**Observed result:** Root shell execution
